@@ -22,6 +22,7 @@ try:
         normalize_diet,
         sanitize_untrusted_text,
     )
+    from .mcp_server import mcp, mcp_asgi_app
     from .models import CartItem, Dish, Order, Restaurant, User
 except ImportError:
     from auth import create_access_token, get_current_user, hash_password, verify_password
@@ -32,6 +33,7 @@ except ImportError:
         normalize_diet,
         sanitize_untrusted_text,
     )
+    from mcp_server import mcp, mcp_asgi_app
     from models import CartItem, Dish, Order, Restaurant, User
 
 ORDER_STATUS_FLOW = [
@@ -46,7 +48,8 @@ ORDER_STATUS_FLOW = [
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
-    yield
+    async with mcp.session_manager.run():
+        yield
 
 
 app = FastAPI(title="Twiggy Genie API", version="0.1.0", lifespan=lifespan)
@@ -616,3 +619,7 @@ def advance_order_status(
     db.commit()
     db.refresh(order)
     return OrderOut.model_validate(order)
+
+
+# Mount the Streamable HTTP MCP server at /mcp (must remain after all REST routes)
+app.mount("/", mcp_asgi_app)

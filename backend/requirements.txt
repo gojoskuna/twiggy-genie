@@ -6,3 +6,4 @@ pyjwt
 passlib[bcrypt]
 python-dotenv
 httpx
+mcp>=2.0.0,<3.0.0
