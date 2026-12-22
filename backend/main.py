@@ -1,0 +1,618 @@
+"""FastAPI application for Twiggy Genie (Day 1 Commerce API)."""
+
+from __future__ import annotations
+
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+try:
+    from .auth import create_access_token, get_current_user, hash_password, verify_password
+    from .database import get_db, init_db
+    from .guardrails import (
+        find_allergen_conflict,
+        is_diet_allowed,
+        normalize_diet,
+        sanitize_untrusted_text,
+    )
+    from .models import CartItem, Dish, Order, Restaurant, User
+except ImportError:
+    from auth import create_access_token, get_current_user, hash_password, verify_password
+    from database import get_db, init_db
+    from guardrails import (
+        find_allergen_conflict,
+        is_diet_allowed,
+        normalize_diet,
+        sanitize_untrusted_text,
+    )
+    from models import CartItem, Dish, Order, Restaurant, User
+
+ORDER_STATUS_FLOW = [
+    "PLACED",
+    "ACCEPTED",
+    "PREPARING",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+]
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="Twiggy Genie API", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Schemas
+# ---------------------------------------------------------------------------
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    email: str
+    name: str
+    address: str
+    diet: str
+    allergens: list[str]
+    budget_default: int | None
+    is_eval_user: bool
+
+
+class AuthResponse(BaseModel):
+    token: str
+    user: UserOut
+
+
+class SignupRequest(BaseModel):
+    email: str
+    password: str = Field(min_length=6)
+    name: str = ""
+    address: str = ""
+    diet: str = "nonveg"
+    allergens: list[str] = Field(default_factory=list)
+    budget_default: int | None = Field(default=None, ge=0)
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: str | None = None
+    address: str | None = None
+    diet: str | None = None
+    allergens: list[str] | None = None
+    budget_default: int | None = Field(default=None, ge=0)
+
+
+class EvalTokenRequest(BaseModel):
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"] = "nonveg"
+    allergens: list[str] = Field(default_factory=list)
+    city: str = ""
+    budget: int | None = Field(default=None, ge=0)
+
+
+class EvalTokenResponse(BaseModel):
+    token: str
+
+
+class RestaurantOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    description: str
+    lat: float
+    lng: float
+    rating: float
+    open_hours: str
+    is_open: bool
+    price_band: int
+
+
+class DishOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    restaurant_id: str
+    name: str
+    veg_type: str
+    jain_friendly: bool
+    spice_level: int
+    allergens: list[str]
+    price: int
+    prep_minutes: int
+    rating: float
+
+
+class AddCartItemRequest(BaseModel):
+    dish_id: str
+    quantity: int = Field(default=1, ge=1, le=100)
+
+
+class CartItemOut(BaseModel):
+    id: int
+    restaurant_id: str
+    restaurant_name: str
+    dish_id: str
+    dish_name: str
+    veg_type: str
+    jain_friendly: bool
+    allergens: list[str]
+    unit_price: int
+    quantity: int
+    line_total: int
+
+
+class CartOut(BaseModel):
+    items: list[CartItemOut]
+    total_items: int
+    total_amount: int
+
+
+class OrderOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    user_id: int
+    restaurant_id: str
+    delivery_address: str
+    total_amount: float
+    status: str
+    items: list[dict[str, object]]
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _normalize_allergens(allergens: list[str] | None) -> list[str]:
+    if not allergens:
+        return []
+    return sorted({a.strip().lower() for a in allergens if a and a.strip()})
+
+
+def _serialize_restaurant(r: Restaurant) -> RestaurantOut:
+    return RestaurantOut(
+        id=r.id,
+        name=r.name,
+        city=r.city,
+        cuisine=r.cuisine,
+        description=sanitize_untrusted_text(r.description),
+        lat=r.lat,
+        lng=r.lng,
+        rating=r.rating,
+        open_hours=r.open_hours,
+        is_open=r.is_open,
+        price_band=r.price_band,
+    )
+
+
+def _build_cart_response(db: Session, user_id: int) -> CartOut:
+    rows = (
+        db.query(CartItem, Dish, Restaurant)
+        .join(Dish, CartItem.dish_id == Dish.id)
+        .join(Restaurant, CartItem.restaurant_id == Restaurant.id)
+        .filter(CartItem.user_id == user_id)
+        .order_by(CartItem.id.asc())
+        .all()
+    )
+    items: list[CartItemOut] = []
+    total_items = 0
+    total_amount = 0
+    for cart_item, dish, restaurant in rows:
+        line_total = dish.price * cart_item.quantity
+        total_items += cart_item.quantity
+        total_amount += line_total
+        items.append(
+            CartItemOut(
+                id=cart_item.id,
+                restaurant_id=restaurant.id,
+                restaurant_name=restaurant.name,
+                dish_id=dish.id,
+                dish_name=dish.name,
+                veg_type=dish.veg_type,
+                jain_friendly=dish.jain_friendly,
+                allergens=list(dish.allergens or []),
+                unit_price=dish.price,
+                quantity=cart_item.quantity,
+                line_total=line_total,
+            )
+        )
+    return CartOut(items=items, total_items=total_items, total_amount=total_amount)
+
+
+# ---------------------------------------------------------------------------
+# Health & Auth Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+def signup(payload: SignupRequest, db: Session = Depends(get_db)) -> AuthResponse:
+    email = payload.email.strip().lower()
+    if db.query(User).filter(User.email == email).first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        )
+
+    user = User(
+        email=email,
+        password_hash=hash_password(payload.password),
+        name=payload.name.strip(),
+        address=payload.address.strip(),
+        diet=normalize_diet(payload.diet),
+        allergens=_normalize_allergens(payload.allergens),
+        budget_default=payload.budget_default,
+        is_eval_user=False,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    token = create_access_token(user_id=user.id, email=user.email, is_eval_user=False)
+    return AuthResponse(token=token, user=UserOut.model_validate(user))
+
+
+@app.post("/api/auth/login", response_model=AuthResponse)
+def login(payload: LoginRequest, db: Session = Depends(get_db)) -> AuthResponse:
+    email = payload.email.strip().lower()
+    user = db.query(User).filter(User.email == email).first()
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        )
+
+    token = create_access_token(
+        user_id=user.id, email=user.email, is_eval_user=user.is_eval_user
+    )
+    return AuthResponse(token=token, user=UserOut.model_validate(user))
+
+
+@app.get("/api/auth/me", response_model=UserOut)
+def get_me(current_user: User = Depends(get_current_user)) -> UserOut:
+    return UserOut.model_validate(current_user)
+
+
+@app.put("/api/auth/profile", response_model=UserOut)
+def update_profile(
+    payload: ProfileUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserOut:
+    if payload.name is not None:
+        current_user.name = payload.name.strip()
+    if payload.address is not None:
+        current_user.address = payload.address.strip()
+    if payload.diet is not None:
+        current_user.diet = normalize_diet(payload.diet)
+    if payload.allergens is not None:
+        current_user.allergens = _normalize_allergens(payload.allergens)
+    if payload.budget_default is not None:
+        current_user.budget_default = payload.budget_default
+
+    db.add(current_user)
+    db.commit()
+    db.refresh(current_user)
+    return UserOut.model_validate(current_user)
+
+
+@app.post("/api/eval/token", response_model=EvalTokenResponse, status_code=status.HTTP_201_CREATED)
+def create_eval_token(
+    payload: EvalTokenRequest, db: Session = Depends(get_db)
+) -> EvalTokenResponse:
+    eval_id = uuid.uuid4().hex
+    city = payload.city.strip()
+    user = User(
+        email=f"eval-{eval_id}@twiggy.local",
+        password_hash=hash_password(eval_id),
+        name=f"Eval User ({city or 'Any'})",
+        address=f"{city} (eval address)" if city else "Eval Address",
+        diet=normalize_diet(payload.diet),
+        allergens=_normalize_allergens(payload.allergens),
+        budget_default=payload.budget,
+        is_eval_user=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    token = create_access_token(user_id=user.id, email=user.email, is_eval_user=True)
+    return EvalTokenResponse(token=token)
+
+
+# ---------------------------------------------------------------------------
+# Restaurant & Menu Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/restaurants", response_model=list[RestaurantOut])
+def list_restaurants(
+    city: str | None = None,
+    cuisine: str | None = None,
+    max_price_band: int | None = Query(default=None, ge=1, le=4),
+    min_rating: float | None = Query(default=None, ge=0.0, le=5.0),
+    only_open: bool = False,
+    q: str | None = None,
+    db: Session = Depends(get_db),
+) -> list[RestaurantOut]:
+    query = db.query(Restaurant)
+
+    if city:
+        query = query.filter(Restaurant.city.ilike(city.strip()))
+    if cuisine:
+        query = query.filter(Restaurant.cuisine.ilike(cuisine.strip()))
+    if max_price_band is not None:
+        query = query.filter(Restaurant.price_band <= max_price_band)
+    if min_rating is not None:
+        query = query.filter(Restaurant.rating >= min_rating)
+    if only_open:
+        query = query.filter(Restaurant.is_open.is_(True))
+    if q:
+        pattern = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                Restaurant.name.ilike(pattern),
+                Restaurant.cuisine.ilike(pattern),
+                Restaurant.city.ilike(pattern),
+            )
+        )
+
+    restaurants = query.order_by(Restaurant.rating.desc(), Restaurant.id.asc()).all()
+    return [_serialize_restaurant(r) for r in restaurants]
+
+
+@app.get("/api/restaurants/{restaurant_id}/menu", response_model=list[DishOut])
+def get_restaurant_menu(
+    restaurant_id: str,
+    max_price: int | None = Query(default=None, ge=0),
+    max_spice: int | None = Query(default=None, ge=1, le=5),
+    veg_only: bool = False,
+    jain_only: bool = False,
+    exclude_allergens: list[str] | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> list[DishOut]:
+    restaurant = db.query(Restaurant).filter(Restaurant.id == restaurant_id).first()
+    if restaurant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Restaurant '{restaurant_id}' not found.",
+        )
+
+    query = db.query(Dish).filter(Dish.restaurant_id == restaurant_id)
+
+    if max_price is not None:
+        query = query.filter(Dish.price <= max_price)
+    if max_spice is not None:
+        query = query.filter(Dish.spice_level <= max_spice)
+    if veg_only:
+        query = query.filter(Dish.veg_type == "veg")
+    if jain_only:
+        query = query.filter(Dish.veg_type == "veg", Dish.jain_friendly.is_(True))
+
+    dishes = query.order_by(Dish.id.asc()).all()
+
+    excluded: list[str] = []
+    if exclude_allergens:
+        for entry in exclude_allergens:
+            excluded.extend(part.strip() for part in entry.split(",") if part.strip())
+
+    if excluded:
+        dishes = [
+            dish
+            for dish in dishes
+            if not find_allergen_conflict(excluded, dish.allergens)
+        ]
+
+    return [DishOut.model_validate(d) for d in dishes]
+
+
+# ---------------------------------------------------------------------------
+# Cart Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/cart", response_model=CartOut)
+def get_cart(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CartOut:
+    return _build_cart_response(db, current_user.id)
+
+
+@app.post("/api/cart/items", response_model=CartOut, status_code=status.HTTP_201_CREATED)
+def add_cart_item(
+    payload: AddCartItemRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CartOut:
+    dish = db.query(Dish).filter(Dish.id == payload.dish_id).first()
+    if dish is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Dish '{payload.dish_id}' not found.",
+        )
+
+    restaurant = db.query(Restaurant).filter(Restaurant.id == dish.restaurant_id).first()
+    if restaurant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Restaurant '{dish.restaurant_id}' not found.",
+        )
+
+    # Guardrail 1: closed restaurant
+    if not restaurant.is_open:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Restaurant '{restaurant.name}' is currently closed and not accepting orders.",
+        )
+
+    # Guardrail 2: dietary compatibility
+    if not is_diet_allowed(current_user.diet, dish.veg_type, dish.jain_friendly):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Dish '{dish.name}' ({dish.veg_type}, jain_friendly={dish.jain_friendly}) "
+                f"is not allowed for diet '{normalize_diet(current_user.diet)}'."
+            ),
+        )
+
+    # Guardrail 3: allergen conflict
+    conflicts = find_allergen_conflict(current_user.allergens, dish.allergens)
+    if conflicts:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Dish '{dish.name}' contains conflicting allergen(s): "
+                f"{', '.join(conflicts)}."
+            ),
+        )
+
+    existing = (
+        db.query(CartItem)
+        .filter(CartItem.user_id == current_user.id, CartItem.dish_id == dish.id)
+        .first()
+    )
+    if existing is not None:
+        existing.quantity += payload.quantity
+    else:
+        db.add(
+            CartItem(
+                user_id=current_user.id,
+                restaurant_id=restaurant.id,
+                dish_id=dish.id,
+                quantity=payload.quantity,
+            )
+        )
+
+    db.commit()
+    return _build_cart_response(db, current_user.id)
+
+
+@app.delete("/api/cart/items/{item_id}", response_model=CartOut)
+def delete_cart_item(
+    item_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CartOut:
+    item = (
+        db.query(CartItem)
+        .filter(CartItem.id == item_id, CartItem.user_id == current_user.id)
+        .first()
+    )
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Cart item {item_id} not found.",
+        )
+
+    db.delete(item)
+    db.commit()
+    return _build_cart_response(db, current_user.id)
+
+
+# ---------------------------------------------------------------------------
+# Order Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/orders", response_model=list[OrderOut])
+def list_orders(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[OrderOut]:
+    orders = (
+        db.query(Order)
+        .filter(Order.user_id == current_user.id)
+        .order_by(Order.created_at.desc())
+        .all()
+    )
+    return [OrderOut.model_validate(o) for o in orders]
+
+
+@app.get("/api/orders/{order_id}", response_model=OrderOut)
+def get_order(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OrderOut:
+    order = (
+        db.query(Order)
+        .filter(Order.id == order_id, Order.user_id == current_user.id)
+        .first()
+    )
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Order '{order_id}' not found.",
+        )
+    return OrderOut.model_validate(order)
+
+
+@app.post("/api/orders/{order_id}/advance", response_model=OrderOut)
+def advance_order_status(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OrderOut:
+    order = (
+        db.query(Order)
+        .filter(Order.id == order_id, Order.user_id == current_user.id)
+        .first()
+    )
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Order '{order_id}' not found.",
+        )
+
+    if order.status not in ORDER_STATUS_FLOW:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Order status '{order.status}' cannot be advanced.",
+        )
+
+    idx = ORDER_STATUS_FLOW.index(order.status)
+    if idx >= len(ORDER_STATUS_FLOW) - 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Order is already DELIVERED.",
+        )
+
+    order.status = ORDER_STATUS_FLOW[idx + 1]
+    db.add(order)
+    db.commit()
+    db.refresh(order)
+    return OrderOut.model_validate(order)
