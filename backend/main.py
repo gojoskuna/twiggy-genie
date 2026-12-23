@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 try:
-    from .auth import create_access_token, get_current_user, hash_password, verify_password
-    from .database import get_db, init_db
+    from .agent import run_agent_turn
+    from .auth import (
+        bearer_scheme,
+        create_access_token,
+        get_current_user,
+        hash_password,
+        verify_password,
+    )
+    from .database import SessionLocal, get_db, init_db
     from .guardrails import (
         find_allergen_conflict,
         is_diet_allowed,
@@ -23,10 +34,17 @@ try:
         sanitize_untrusted_text,
     )
     from .mcp_server import mcp, mcp_asgi_app
-    from .models import CartItem, Dish, Order, Restaurant, User
+    from .models import CartItem, ChatMessage, Dish, Order, Restaurant, User
 except ImportError:
-    from auth import create_access_token, get_current_user, hash_password, verify_password
-    from database import get_db, init_db
+    from agent import run_agent_turn
+    from auth import (
+        bearer_scheme,
+        create_access_token,
+        get_current_user,
+        hash_password,
+        verify_password,
+    )
+    from database import SessionLocal, get_db, init_db
     from guardrails import (
         find_allergen_conflict,
         is_diet_allowed,
@@ -34,7 +52,7 @@ except ImportError:
         sanitize_untrusted_text,
     )
     from mcp_server import mcp, mcp_asgi_app
-    from models import CartItem, Dish, Order, Restaurant, User
+    from models import CartItem, ChatMessage, Dish, Order, Restaurant, User
 
 ORDER_STATUS_FLOW = [
     "PLACED",
@@ -188,6 +206,33 @@ class OrderOut(BaseModel):
     items: list[dict[str, object]]
     created_at: datetime
     updated_at: datetime
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1)
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+
+
+class ChatSyncResponse(BaseModel):
+    session_id: str
+    reply: str
+    tool_trace: list[dict[str, Any]]
+    token_usage: dict[str, int]
+    cart: CartOut
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChatMessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    session_id: str
+    role: str
+    content: str
+    tool_trace: list[dict[str, Any]]
+    token_usage: dict[str, int]
+    meta: dict[str, Any]
+    created_at: datetime
 
 
 # ---------------------------------------------------------------------------
@@ -544,6 +589,178 @@ def delete_cart_item(
     db.delete(item)
     db.commit()
     return _build_cart_response(db, current_user.id)
+
+
+@app.post("/api/cart/clear", response_model=CartOut)
+def clear_cart(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CartOut:
+    db.query(CartItem).filter(CartItem.user_id == current_user.id).delete()
+    db.commit()
+    return _build_cart_response(db, current_user.id)
+
+
+# ---------------------------------------------------------------------------
+# Chat / Genie AI Agent Endpoints
+# ---------------------------------------------------------------------------
+
+
+def _format_sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@app.post("/api/chat")
+async def chat_stream(
+    payload: ChatRequest,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing authentication token.",
+        )
+    token = credentials.credentials
+    session_id = payload.session_id.strip() or "default"
+    user_id = current_user.id
+
+    async def event_generator():
+        queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+        async def on_tool_start(tool_name: str, args: dict[str, Any]) -> None:
+            await queue.put(("tool_start", {"tool": tool_name, "args": args}))
+
+        async def on_tool_end(record: dict[str, Any]) -> None:
+            await queue.put(
+                (
+                    "tool_end",
+                    {
+                        "tool": record.get("tool"),
+                        "duration_ms": record.get("duration_ms"),
+                        "ok": record.get("ok"),
+                        "summary": record.get("summary"),
+                    },
+                )
+            )
+
+        async def on_token(text_chunk: str) -> None:
+            await queue.put(("token", {"text": text_chunk}))
+
+        async def _runner() -> None:
+            try:
+                result = await run_agent_turn(
+                    user_id=user_id,
+                    bearer_token=token,
+                    message=payload.message,
+                    session_id=session_id,
+                    on_tool_start=on_tool_start,
+                    on_tool_end=on_tool_end,
+                    on_token=on_token,
+                )
+                cart_db = SessionLocal()
+                try:
+                    cart_snapshot = _build_cart_response(cart_db, user_id).model_dump()
+                finally:
+                    cart_db.close()
+                await queue.put(("cart_update", cart_snapshot))
+                await queue.put(
+                    (
+                        "done",
+                        {
+                            "session_id": result.session_id,
+                            "reply": result.reply,
+                            "token_usage": result.token_usage,
+                            "trace_summary": [
+                                {
+                                    "tool": t.get("tool"),
+                                    "ok": t.get("ok"),
+                                    "duration_ms": t.get("duration_ms"),
+                                    "summary": t.get("summary"),
+                                }
+                                for t in result.tool_trace
+                            ],
+                        },
+                    )
+                )
+            except Exception as exc:
+                await queue.put(("error", {"detail": str(exc)}))
+            finally:
+                await queue.put(None)
+
+        task = asyncio.create_task(_runner())
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                event_name, event_data = item
+                yield _format_sse(event_name, event_data)
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/chat/sync", response_model=ChatSyncResponse)
+async def chat_sync(
+    payload: ChatRequest,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ChatSyncResponse:
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing authentication token.",
+        )
+    result = await run_agent_turn(
+        user_id=current_user.id,
+        bearer_token=credentials.credentials,
+        message=payload.message,
+        session_id=payload.session_id.strip() or "default",
+    )
+    cart_db = SessionLocal()
+    try:
+        cart_snapshot = _build_cart_response(cart_db, current_user.id)
+    finally:
+        cart_db.close()
+    return ChatSyncResponse(
+        session_id=result.session_id,
+        reply=result.reply,
+        tool_trace=result.tool_trace,
+        token_usage=result.token_usage,
+        cart=cart_snapshot,
+        meta=result.meta,
+    )
+
+
+@app.get("/api/chat/history", response_model=list[ChatMessageOut])
+def chat_history(
+    session_id: str = Query(default="default", min_length=1, max_length=128),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ChatMessageOut]:
+    rows = (
+        db.query(ChatMessage)
+        .filter(
+            ChatMessage.user_id == current_user.id,
+            ChatMessage.session_id == session_id.strip(),
+        )
+        .order_by(ChatMessage.id.asc())
+        .all()
+    )
+    return [ChatMessageOut.model_validate(r) for r in rows]
 
 
 # ---------------------------------------------------------------------------
