@@ -174,6 +174,10 @@ class AddCartItemRequest(BaseModel):
     quantity: int = Field(default=1, ge=1, le=100)
 
 
+class UpdateCartItemRequest(BaseModel):
+    quantity: int = Field(ge=0, le=100)
+
+
 class CartItemOut(BaseModel):
     id: int
     restaurant_id: str
@@ -200,6 +204,7 @@ class OrderOut(BaseModel):
     id: str
     user_id: int
     restaurant_id: str
+    restaurant_name: str = ""
     delivery_address: str
     total_amount: float
     status: str
@@ -569,6 +574,55 @@ def add_cart_item(
     return _build_cart_response(db, current_user.id)
 
 
+@app.patch("/api/cart/items/{item_id}", response_model=CartOut)
+def update_cart_item(
+    item_id: int,
+    payload: UpdateCartItemRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CartOut:
+    item = (
+        db.query(CartItem)
+        .filter(CartItem.id == item_id, CartItem.user_id == current_user.id)
+        .first()
+    )
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Cart item {item_id} not found.",
+        )
+
+    if payload.quantity <= 0:
+        db.delete(item)
+        db.commit()
+        return _build_cart_response(db, current_user.id)
+
+    dish = db.query(Dish).filter(Dish.id == item.dish_id).first()
+    restaurant = db.query(Restaurant).filter(Restaurant.id == item.restaurant_id).first()
+    if payload.quantity > item.quantity and dish and restaurant:
+        if not restaurant.is_open:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Restaurant '{restaurant.name}' is currently closed.",
+            )
+        if not is_diet_allowed(current_user.diet, dish.veg_type, dish.jain_friendly):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Dish '{dish.name}' is not allowed for diet '{normalize_diet(current_user.diet)}'.",
+            )
+        conflicts = find_allergen_conflict(current_user.allergens, dish.allergens)
+        if conflicts:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Dish '{dish.name}' contains conflicting allergen(s): {', '.join(conflicts)}.",
+            )
+
+    item.quantity = payload.quantity
+    db.add(item)
+    db.commit()
+    return _build_cart_response(db, current_user.id)
+
+
 @app.delete("/api/cart/items/{item_id}", response_model=CartOut)
 def delete_cart_item(
     item_id: int,
@@ -638,9 +692,11 @@ async def chat_stream(
                     "tool_end",
                     {
                         "tool": record.get("tool"),
+                        "args": record.get("args", {}),
                         "duration_ms": record.get("duration_ms"),
                         "ok": record.get("ok"),
                         "summary": record.get("summary"),
+                        "error": record.get("error"),
                     },
                 )
             )
@@ -764,8 +820,29 @@ def chat_history(
 
 
 # ---------------------------------------------------------------------------
-# Order Endpoints
+# Order Endpoints & Real-Time Status Pub/Sub (G3)
 # ---------------------------------------------------------------------------
+
+_CANCELLABLE_STATUSES = {"PLACED", "ACCEPTED"}
+_order_subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = {}
+
+
+def _serialize_order(order: Order, restaurant_name: str = "") -> OrderOut:
+    data = OrderOut.model_validate(order)
+    data.restaurant_name = restaurant_name
+    return data
+
+
+def _publish_order_event(order_out: OrderOut) -> None:
+    subs = list(_order_subscribers.get(order_out.id, []))
+    if not subs:
+        return
+    payload = order_out.model_dump(mode="json")
+    for loop, q in subs:
+        try:
+            loop.call_soon_threadsafe(q.put_nowait, payload)
+        except RuntimeError:
+            pass
 
 
 @app.get("/api/orders", response_model=list[OrderOut])
@@ -773,13 +850,14 @@ def list_orders(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[OrderOut]:
-    orders = (
-        db.query(Order)
+    rows = (
+        db.query(Order, Restaurant.name)
+        .join(Restaurant, Order.restaurant_id == Restaurant.id)
         .filter(Order.user_id == current_user.id)
         .order_by(Order.created_at.desc())
         .all()
     )
-    return [OrderOut.model_validate(o) for o in orders]
+    return [_serialize_order(o, r_name) for o, r_name in rows]
 
 
 @app.get("/api/orders/{order_id}", response_model=OrderOut)
@@ -788,17 +866,19 @@ def get_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OrderOut:
-    order = (
-        db.query(Order)
+    row = (
+        db.query(Order, Restaurant.name)
+        .join(Restaurant, Order.restaurant_id == Restaurant.id)
         .filter(Order.id == order_id, Order.user_id == current_user.id)
         .first()
     )
-    if order is None:
+    if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Order '{order_id}' not found.",
         )
-    return OrderOut.model_validate(order)
+    order, r_name = row
+    return _serialize_order(order, r_name)
 
 
 @app.post("/api/orders/{order_id}/advance", response_model=OrderOut)
@@ -807,16 +887,18 @@ def advance_order_status(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OrderOut:
-    order = (
-        db.query(Order)
+    row = (
+        db.query(Order, Restaurant.name)
+        .join(Restaurant, Order.restaurant_id == Restaurant.id)
         .filter(Order.id == order_id, Order.user_id == current_user.id)
         .first()
     )
-    if order is None:
+    if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Order '{order_id}' not found.",
         )
+    order, r_name = row
 
     if order.status not in ORDER_STATUS_FLOW:
         raise HTTPException(
@@ -835,7 +917,127 @@ def advance_order_status(
     db.add(order)
     db.commit()
     db.refresh(order)
-    return OrderOut.model_validate(order)
+    out = _serialize_order(order, r_name)
+    _publish_order_event(out)
+    return out
+
+
+@app.post("/api/orders/{order_id}/cancel", response_model=OrderOut)
+def cancel_order_rest(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OrderOut:
+    row = (
+        db.query(Order, Restaurant.name)
+        .join(Restaurant, Order.restaurant_id == Restaurant.id)
+        .filter(Order.id == order_id, Order.user_id == current_user.id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Order '{order_id}' not found.",
+        )
+    order, r_name = row
+
+    if order.status not in _CANCELLABLE_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Order '{order.id}' cannot be cancelled because its status is '{order.status}'. "
+                "Only PLACED or ACCEPTED orders can be cancelled."
+            ),
+        )
+
+    order.status = "CANCELLED"
+    db.add(order)
+    db.commit()
+    db.refresh(order)
+    out = _serialize_order(order, r_name)
+    _publish_order_event(out)
+    return out
+
+
+@app.get("/api/orders/{order_id}/stream")
+async def stream_order_status(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+) -> StreamingResponse:
+    check_db = SessionLocal()
+    try:
+        row = (
+            check_db.query(Order, Restaurant.name)
+            .join(Restaurant, Order.restaurant_id == Restaurant.id)
+            .filter(Order.id == order_id, Order.user_id == current_user.id)
+            .first()
+        )
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Order '{order_id}' not found.",
+            )
+        initial = _serialize_order(row[0], row[1])
+    finally:
+        check_db.close()
+
+    user_id = current_user.id
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subscriber = (loop, queue)
+    _order_subscribers.setdefault(order_id, []).append(subscriber)
+
+    async def event_generator():
+        last_status = initial.status
+        try:
+            yield _format_sse("status", initial.model_dump(mode="json"))
+            if last_status in {"DELIVERED", "CANCELLED"}:
+                return
+            while True:
+                try:
+                    payload = await asyncio.wait_for(queue.get(), timeout=2.0)
+                    last_status = str(payload.get("status") or last_status)
+                    yield _format_sse("status", payload)
+                    if last_status in {"DELIVERED", "CANCELLED"}:
+                        return
+                except asyncio.TimeoutError:
+                    # Also detect updates performed via MCP (e.g. cancel_order)
+                    poll_db = SessionLocal()
+                    try:
+                        poll_row = (
+                            poll_db.query(Order, Restaurant.name)
+                            .join(Restaurant, Order.restaurant_id == Restaurant.id)
+                            .filter(Order.id == order_id, Order.user_id == user_id)
+                            .first()
+                        )
+                        if poll_row is None:
+                            return
+                        current_out = _serialize_order(poll_row[0], poll_row[1])
+                    finally:
+                        poll_db.close()
+                    if current_out.status != last_status:
+                        last_status = current_out.status
+                        yield _format_sse("status", current_out.model_dump(mode="json"))
+                        if last_status in {"DELIVERED", "CANCELLED"}:
+                            return
+                    else:
+                        yield ": keep-alive\n\n"
+        finally:
+            subs = _order_subscribers.get(order_id, [])
+            if subscriber in subs:
+                subs.remove(subscriber)
+            if not subs:
+                _order_subscribers.pop(order_id, None)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # Mount the Streamable HTTP MCP server at /mcp (must remain after all REST routes)

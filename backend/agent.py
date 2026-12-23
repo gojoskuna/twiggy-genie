@@ -63,11 +63,11 @@ TokenCallback = Callable[[str], Awaitable[None]]
 
 _EXPLICIT_CONFIRM_RE = re.compile(
     r"\b("
-    r"yes|yep|yeah|yup|haan|haa|han|ji|"
+    r"yes|yep|yeah|yup|haan|haa|han|hn|ji|"
     r"confirm|confirmed|confirming|"
     r"place\s+(it|the\s+order|my\s+order|order)|"
     r"go\s+ahead|proceed|book\s+it|order\s+it|"
-    r"kar\s*do|kardo|bhej\s*do|theek\s+hai|bilkul"
+    r"kar\s*do|kardo|bhej\s*do|theek\s+hai|bilkul|ok\s+order|ok\s+place"
     r")\b",
     re.IGNORECASE,
 )
@@ -85,6 +85,7 @@ class AgentState(TypedDict):
     output_tokens: int
     total_tokens: int
     preview_called_this_turn: bool
+    cart_modified_this_turn: bool
     requires_extra_confirm_this_turn: bool
     last_confirmation_id: str | None
 
@@ -310,6 +311,73 @@ def _infer_city_from_user(user: User) -> str:
     return "Unknown (ask user if needed)"
 
 
+def _evaluate_place_order_gate(
+    *,
+    tc_args: dict[str, Any],
+    preview_called_this_turn: bool,
+    cart_modified_this_turn: bool,
+    prior_awaiting_confirm: bool,
+    prior_requires_extra: bool,
+    prior_extra_confirm_ack: bool,
+    user_confirmed_now: bool,
+) -> dict[str, Any] | None:
+    """Deterministic safety gate for place_order.
+
+    Returns a blocking payload dict when rejected, or None when allowed.
+    """
+    can_place_after_reused_preview = (
+        prior_awaiting_confirm and user_confirmed_now and not cart_modified_this_turn
+    )
+    if preview_called_this_turn and not can_place_after_reused_preview:
+        return {
+            "ok": False,
+            "reason": (
+                "Safety gate blocked place_order: preview_order was already called "
+                "in this same turn. Show the preview and wait for explicit user "
+                "confirmation in the next message."
+            ),
+        }
+    if not prior_awaiting_confirm and not preview_called_this_turn:
+        return {
+            "ok": False,
+            "reason": (
+                "Safety gate blocked place_order: no order preview has been shown "
+                "to the user yet. Call preview_order first and ask for confirmation."
+            ),
+        }
+    if not user_confirmed_now:
+        return {
+            "ok": False,
+            "reason": (
+                "Safety gate blocked place_order: the latest user message is not an "
+                "explicit order confirmation. Call preview_order if needed and ask "
+                "the user to explicitly confirm first."
+            ),
+        }
+    if prior_requires_extra:
+        if not prior_extra_confirm_ack:
+            return {
+                "ok": False,
+                "requires_extra_confirm": True,
+                "reason": (
+                    "Safety gate blocked place_order: this order exceeds ₹2,000 and "
+                    "a single confirmation is not enough. Acknowledge the user's first "
+                    "confirmation, highlight the > ₹2,000 total, and ask for a SECOND "
+                    "explicit confirmation before calling place_order(..., confirm_above_2000=True)."
+                ),
+            }
+        if not bool(tc_args.get("confirm_above_2000", False)):
+            return {
+                "ok": False,
+                "requires_extra_confirm": True,
+                "reason": (
+                    "Safety gate blocked place_order: this order exceeds ₹2,000 and "
+                    "requires confirm_above_2000=True."
+                ),
+            }
+    return None
+
+
 def _build_system_prompt(user: User, last_assistant_meta: dict[str, Any] | None = None) -> str:
     safe_city = sanitize_untrusted_text(_infer_city_from_user(user))
     safe_address = sanitize_untrusted_text(user.address or "Not saved yet")
@@ -321,14 +389,36 @@ def _build_system_prompt(user: User, last_assistant_meta: dict[str, Any] | None 
     if last_assistant_meta and last_assistant_meta.get("awaiting_confirm") and last_assistant_meta.get("confirmation_id"):
         cid = str(last_assistant_meta["confirmation_id"])
         extra = bool(last_assistant_meta.get("requires_extra_confirm", False))
-        pending_block = (
-            f"\nPending Order Confirmation (from previous turn):\n"
-            f"- confirmation_id: `{cid}`\n"
-            f"- requires_extra_confirm (> ₹2,000): {extra}\n"
-            f"If the user explicitly confirms this exact order right now, call "
-            f"`place_order(confirmation_id=\"{cid}\", confirm_above_2000={extra})` directly "
-            f"— do NOT call `preview_order` again unless the cart was modified.\n"
-        )
+        extra_ack = bool(last_assistant_meta.get("extra_confirm_acknowledged", False))
+        if extra and not extra_ack:
+            pending_block = (
+                f"\nPending Order Confirmation (from previous turn):\n"
+                f"- confirmation_id: `{cid}`\n"
+                f"- requires_extra_confirm (> ₹2,000): True\n"
+                f"- second_confirmation_received: False\n"
+                f"Even if the user says yes right now, this is ONLY their FIRST confirmation "
+                f"for an order above ₹2,000. Do NOT call `place_order` yet — highlight the > ₹2,000 "
+                f"total and ask for a SECOND explicit confirmation.\n"
+            )
+        elif extra and extra_ack:
+            pending_block = (
+                f"\nPending Order Confirmation (from previous turn):\n"
+                f"- confirmation_id: `{cid}`\n"
+                f"- requires_extra_confirm (> ₹2,000): True\n"
+                f"- second_confirmation_received: True\n"
+                f"If the user explicitly confirms this > ₹2,000 order right now, call "
+                f"`place_order(confirmation_id=\"{cid}\", confirm_above_2000=True)` directly "
+                f"— do NOT call `preview_order` again unless the cart was modified.\n"
+            )
+        else:
+            pending_block = (
+                f"\nPending Order Confirmation (from previous turn):\n"
+                f"- confirmation_id: `{cid}`\n"
+                f"- requires_extra_confirm (> ₹2,000): False\n"
+                f"If the user explicitly confirms this exact order right now, call "
+                f"`place_order(confirmation_id=\"{cid}\", confirm_above_2000=False)` directly "
+                f"— do NOT call `preview_order` again unless the cart was modified.\n"
+            )
 
     return f"""You are **Twiggy Genie**, a helpful, safety-first AI food-ordering assistant for India.
 
@@ -349,7 +439,8 @@ Strict Operating Rules:
 7. **Language matching:** Reply in English when the user writes in English. Only reply in Hinglish if the user writes in Hinglish (keeping prices, dish names, and safety warnings crystal clear).
 8. **Concise & factual:** Only mention restaurants, dishes, prices, ETAs, and order statuses actually returned by tools. Always pass `only_open=False` when the user explicitly asks about a named restaurant that might be closed.
 9. **Parameter accuracy:** In `search_restaurants`, `max_price_band` is a tier from `1` to `4` (1=budget, 2=moderate, 3=upscale, 4=premium), NOT rupees. Use `max_price` in `get_menu` to filter dish prices in rupees. Do not pass dish traits like "spicy" as `cuisine`.
-10. **Honesty on failures:** NEVER tell the user an order was placed unless `place_order` returned `ok: true` with an `order_id`. NEVER present a `confirmation_id` as an `order_id`."""
+10. **Honesty on failures:** NEVER tell the user an order was placed unless `place_order` returned `ok: true` with an `order_id`. NEVER present a `confirmation_id` as an `order_id`.
+11. **Delivery fee & budget caps:** A flat ₹30 delivery fee is included in `total_amount`. When a user states an explicit price cap (e.g., "under 300"), pick dishes priced at or below `cap - 30` (e.g., ≤ ₹270) so the final total stays within their cap. Always mention any soft `budget_warning` returned by `view_cart` or `preview_order`."""
 
 
 def _load_session_history(
@@ -458,7 +549,9 @@ async def run_agent_turn(
         raise ValueError("Message cannot be empty.")
 
     history_messages, last_assistant_meta = _load_session_history(user_id, session_id)
+    prior_awaiting_confirm = bool(last_assistant_meta.get("awaiting_confirm", False))
     prior_requires_extra = bool(last_assistant_meta.get("requires_extra_confirm", False))
+    prior_extra_confirm_ack = bool(last_assistant_meta.get("extra_confirm_acknowledged", False))
     prior_confirmation_id = last_assistant_meta.get("confirmation_id")
     user_confirmed_now = _is_explicit_confirmation(user_text)
 
@@ -505,6 +598,7 @@ async def run_agent_turn(
             tool_calls = list(getattr(last_msg, "tool_calls", None) or [])
             tool_messages: list[ToolMessage] = []
             preview_called = state["preview_called_this_turn"]
+            cart_modified = state["cart_modified_this_turn"]
             requires_extra = state["requires_extra_confirm_this_turn"]
             last_conf_id = state["last_confirmation_id"]
             step_count = state["step_count"]
@@ -515,36 +609,75 @@ async def run_agent_turn(
                 tc_id = str(tc.get("id") or f"call_{step_count}_{tc_name}")
                 step_count += 1
 
+                # Reuse the pending preview if the model redundantly calls preview_order
+                # during an explicit confirmation turn (prevents same-turn block loops
+                # while keeping the two-step > ₹2,000 gate strictly enforced).
+                if (
+                    tc_name == "preview_order"
+                    and prior_awaiting_confirm
+                    and prior_confirmation_id
+                    and user_confirmed_now
+                    and not cart_modified
+                ):
+                    if on_tool_start is not None:
+                        await on_tool_start(tc_name, tc_args)
+                    if prior_requires_extra and not prior_extra_confirm_ack:
+                        reuse_msg = (
+                            "Pending > ₹2,000 preview already shown, and only the FIRST "
+                            "confirmation has been received. Do NOT call place_order yet — "
+                            "highlight the > ₹2,000 total and ask for a SECOND explicit confirmation."
+                        )
+                    else:
+                        reuse_msg = (
+                            f"Pending preview was already shown to the user and confirmed. "
+                            f"Call place_order(confirmation_id=\"{prior_confirmation_id}\", "
+                            f"confirm_above_2000={prior_requires_extra}) directly."
+                        )
+                    payload = {
+                        "ok": True,
+                        "confirmation_id": str(prior_confirmation_id),
+                        "requires_extra_confirm": prior_requires_extra,
+                        "extra_confirm_acknowledged": prior_extra_confirm_ack,
+                        "reused_pending_preview": True,
+                        "message": reuse_msg,
+                    }
+                    record = {
+                        "tool": tc_name,
+                        "args": tc_args,
+                        "duration_ms": 0,
+                        "ok": True,
+                        "summary": f"Reused pending preview ({str(prior_confirmation_id)[:8]}…).",
+                    }
+                    trace.append(record)
+                    if on_tool_end is not None:
+                        await on_tool_end(record)
+                    preview_called = True
+                    last_conf_id = str(prior_confirmation_id)
+                    requires_extra = prior_requires_extra
+                    tool_messages.append(
+                        ToolMessage(
+                            content=json.dumps(payload, ensure_ascii=False),
+                            tool_call_id=tc_id,
+                            name=tc_name,
+                        )
+                    )
+                    continue
+
+                if tc_name in {"add_to_cart", "remove_cart_item", "clear_cart"}:
+                    cart_modified = True
+
                 # Programmatic defense-in-depth safety gate before place_order
                 blocked_payload: dict[str, Any] | None = None
                 if tc_name == "place_order":
-                    if preview_called:
-                        blocked_payload = {
-                            "ok": False,
-                            "reason": (
-                                "Safety gate blocked place_order: preview_order was already called "
-                                "in this same turn. Show the preview and wait for explicit user "
-                                "confirmation in the next message."
-                            ),
-                        }
-                    elif not user_confirmed_now:
-                        blocked_payload = {
-                            "ok": False,
-                            "reason": (
-                                "Safety gate blocked place_order: the latest user message is not an "
-                                "explicit order confirmation. Call preview_order if needed and ask "
-                                "the user to explicitly confirm first."
-                            ),
-                        }
-                    elif prior_requires_extra and not bool(tc_args.get("confirm_above_2000", False)):
-                        blocked_payload = {
-                            "ok": False,
-                            "requires_extra_confirm": True,
-                            "reason": (
-                                "Safety gate blocked place_order: this order exceeds ₹2,000 and "
-                                "requires explicit re-confirmation with confirm_above_2000=True."
-                            ),
-                        }
+                    blocked_payload = _evaluate_place_order_gate(
+                        tc_args=tc_args,
+                        preview_called_this_turn=preview_called,
+                        cart_modified_this_turn=cart_modified,
+                        prior_awaiting_confirm=prior_awaiting_confirm,
+                        prior_requires_extra=prior_requires_extra,
+                        prior_extra_confirm_ack=prior_extra_confirm_ack,
+                        user_confirmed_now=user_confirmed_now,
+                    )
 
                 if blocked_payload is not None:
                     if on_tool_start is not None:
@@ -579,6 +712,7 @@ async def run_agent_turn(
                 elif tc_name == "place_order" and payload.get("ok"):
                     requires_extra = False
                     last_conf_id = None
+                    preview_called = False
 
                 # Always include both tool_call_id and name (required on gemini-3.8-flash).
                 tool_messages.append(
@@ -593,6 +727,7 @@ async def run_agent_turn(
                 "messages": tool_messages,
                 "step_count": step_count,
                 "preview_called_this_turn": preview_called,
+                "cart_modified_this_turn": cart_modified,
                 "requires_extra_confirm_this_turn": requires_extra,
                 "last_confirmation_id": last_conf_id,
             }
@@ -625,6 +760,7 @@ async def run_agent_turn(
             "output_tokens": 0,
             "total_tokens": 0,
             "preview_called_this_turn": False,
+            "cart_modified_this_turn": False,
             "requires_extra_confirm_this_turn": False,
             "last_confirmation_id": prior_confirmation_id,
         }
@@ -654,15 +790,26 @@ async def run_agent_turn(
 
     # Persist confirmation state for the next turn's safety gate.
     meta: dict[str, Any] = {}
-    if final_state["preview_called_this_turn"]:
+    placed_this_turn = any(t.get("tool") == "place_order" and t.get("ok") for t in trace)
+    fresh_preview = any(
+        t.get("tool") == "preview_order"
+        and t.get("ok")
+        and not str(t.get("summary") or "").startswith("Reused pending preview")
+        for t in trace
+    )
+    if placed_this_turn:
+        meta = {}
+    elif fresh_preview or (final_state["preview_called_this_turn"] and not prior_awaiting_confirm):
         meta["awaiting_confirm"] = True
         meta["requires_extra_confirm"] = bool(final_state["requires_extra_confirm_this_turn"])
+        meta["extra_confirm_acknowledged"] = False
         meta["confirmation_id"] = final_state["last_confirmation_id"]
-    elif prior_requires_extra and any(
-        t.get("tool") == "place_order" and not t.get("ok") for t in trace
-    ):
+    elif prior_awaiting_confirm and not final_state["cart_modified_this_turn"]:
         meta["awaiting_confirm"] = True
-        meta["requires_extra_confirm"] = True
+        meta["requires_extra_confirm"] = prior_requires_extra
+        meta["extra_confirm_acknowledged"] = bool(
+            prior_extra_confirm_ack or (prior_requires_extra and user_confirmed_now)
+        )
         meta["confirmation_id"] = prior_confirmation_id
 
     _save_turn_messages(

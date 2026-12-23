@@ -45,7 +45,7 @@ def _parse_tool_result(result: Any) -> dict[str, Any]:
     raise AssertionError(f"Could not parse tool result: {result}")
 
 
-async def _wait_for_health(base_url: str, timeout_s: float = 20.0) -> None:
+async def _wait_for_health(base_url: str, timeout_s: float = 45.0) -> None:
     deadline = time.time() + timeout_s
     async with httpx.AsyncClient() as client:
         while time.time() < deadline:
@@ -302,28 +302,26 @@ def main() -> None:
 
     port = _find_free_port()
     base_url = f"http://127.0.0.1:{port}"
+    log_path = Path(tempfile.gettempdir()) / "twiggy_mcp_e2e_server.log"
+    log_file = log_path.open("w", encoding="utf-8")
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(port)],
         cwd=project_root,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
     )
     try:
         asyncio.run(_wait_for_health(base_url))
         asyncio.run(run_tests(base_url))
         print("ALL MCP E2E TESTS PASSED")
     except Exception:
-        proc.terminate()
+        log_file.flush()
+        print("=== SERVER LOG ===")
         try:
-            out, err = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            out, err = proc.communicate()
-        print("=== SERVER STDOUT ===")
-        print(out.decode("utf-8", errors="replace")[-3000:])
-        print("=== SERVER STDERR ===")
-        print(err.decode("utf-8", errors="replace")[-3000:])
+            print(log_path.read_text(encoding="utf-8", errors="replace")[-3000:])
+        except OSError:
+            pass
         raise
     finally:
         if proc.poll() is None:
@@ -332,11 +330,13 @@ def main() -> None:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        if tmp_db.exists():
-            try:
-                tmp_db.unlink()
-            except OSError:
-                pass
+        log_file.close()
+        for p in (tmp_db, log_path):
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

@@ -172,6 +172,8 @@ class PreviewOrderOutput(BaseModel):
     delivery_address: str | None = None
     expires_at: str | None = None
     requires_extra_confirm: bool = False
+    budget_default: int | None = None
+    budget_warning: str | None = None
     message: str | None = None
 
 
@@ -724,11 +726,20 @@ def preview_order(delivery_address: str | None = None) -> PreviewOrderOutput:
         db.commit()
         db.refresh(confirmation)
 
+        budget_warning: str | None = None
+        if user.budget_default is not None and total_amount > user.budget_default:
+            budget_warning = (
+                f"Order total ₹{total_amount} exceeds your default budget of "
+                f"₹{user.budget_default} (by ₹{total_amount - user.budget_default})."
+            )
+
         message = (
             f"Please confirm placing this order of ₹{total_amount} "
             f"(subtotal ₹{subtotal} + delivery ₹{delivery_fee}) from {restaurant.name} "
             f"to '{resolved_address}'."
         )
+        if budget_warning:
+            message += f" Note: {budget_warning}"
         if requires_extra_confirm:
             message += (
                 f" WARNING: Total exceeds ₹{EXTRA_CONFIRM_THRESHOLD}. "
@@ -748,6 +759,8 @@ def preview_order(delivery_address: str | None = None) -> PreviewOrderOutput:
             delivery_address=resolved_address,
             expires_at=expires_at.isoformat(),
             requires_extra_confirm=requires_extra_confirm,
+            budget_default=user.budget_default,
+            budget_warning=budget_warning,
             message=message,
         )
     finally:
