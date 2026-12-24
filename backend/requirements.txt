@@ -10,3 +10,4 @@ mcp>=2.0.0,<3.0.0
 langchain-google-genai>=4.5.4
 langgraph
 langchain-core
+psycopg[binary]

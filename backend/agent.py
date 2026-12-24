@@ -55,7 +55,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-MAX_TOOL_STEPS = 8
+MAX_TOOL_STEPS = 10
 MAX_LLM_RETRIES = 4
 HISTORY_LIMIT = 20
 
@@ -175,6 +175,8 @@ def _is_rate_limit_error(exc: Exception) -> bool:
         or "resourceexhausted" in name
         or "resource_exhausted" in msg
         or "429" in msg
+        or "503" in msg
+        or "unavailable" in msg
         or "quota" in msg
         or "rate limit" in msg
     )
@@ -440,7 +442,8 @@ Strict Operating Rules:
 8. **Concise & factual:** Only mention restaurants, dishes, prices, ETAs, and order statuses actually returned by tools. Always pass `only_open=False` when the user explicitly asks about a named restaurant that might be closed.
 9. **Parameter accuracy:** In `search_restaurants`, `max_price_band` is a tier from `1` to `4` (1=budget, 2=moderate, 3=upscale, 4=premium), NOT rupees. Use `max_price` in `get_menu` to filter dish prices in rupees. Do not pass dish traits like "spicy" as `cuisine`.
 10. **Honesty on failures:** NEVER tell the user an order was placed unless `place_order` returned `ok: true` with an `order_id`. NEVER present a `confirmation_id` as an `order_id`.
-11. **Delivery fee & budget caps:** A flat ₹30 delivery fee is included in `total_amount`. When a user states an explicit price cap (e.g., "under 300"), pick dishes priced at or below `cap - 30` (e.g., ≤ ₹270) so the final total stays within their cap. Always mention any soft `budget_warning` returned by `view_cart` or `preview_order`."""
+11. **Delivery fee & budget caps:** A flat ₹30 delivery fee is included in `total_amount`. When a user states an explicit price cap (e.g., "under 300"), pick dishes priced at or below `cap - 30` (e.g., ≤ ₹270) so the final total stays within their cap. Always mention any soft `budget_warning` returned by `view_cart` or `preview_order`.
+12. **Efficient search fallback:** If `search_restaurants` returns 0 results with a `cuisine` or `query` filter, immediately retry ONCE with `cuisine=None, query=None, only_open=True` to check other open restaurants in the same city—never repeat the same failing search. Keep tool calls focused and summarize clearly."""
 
 
 def _load_session_history(

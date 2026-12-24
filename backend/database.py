@@ -11,17 +11,27 @@ from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 load_dotenv()
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./twiggy.db")
+def normalize_database_url(raw_url: str) -> str:
+    """Normalize Postgres scheme prefixes to SQLAlchemy 2 + psycopg v3."""
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
 
-_connect_args: dict[str, object] = {}
-if DATABASE_URL.startswith("sqlite"):
-    _connect_args["check_same_thread"] = False
 
-engine = create_engine(
-    DATABASE_URL,
-    connect_args=_connect_args,
-    pool_pre_ping=True,
-)
+DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", "sqlite:///./twiggy.db"))
+
+_is_sqlite = DATABASE_URL.startswith("sqlite")
+_engine_kwargs: dict[str, object] = {"pool_pre_ping": True}
+if _is_sqlite:
+    _engine_kwargs["connect_args"] = {"check_same_thread": False}
+else:
+    # Recover cleanly from scaled-to-zero Neon / managed Postgres connections.
+    _engine_kwargs["pool_recycle"] = 300
+
+engine = create_engine(DATABASE_URL, **_engine_kwargs)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
