@@ -4,12 +4,14 @@ An AI-powered food-ordering assistant built with **FastAPI**, **SQLAlchemy**, **
 
 ---
 
-## Live Deployment URLs *(fill after deploying)*
+## Live Deployment URLs
 
-- **Frontend (Vercel):** `https://<your-frontend>.vercel.app`
-- **Backend API (Render):** `https://<your-backend>.onrender.com`
-- **Health Check:** `https://<your-backend>.onrender.com/health`
-- **Remote MCP Endpoint:** `https://<your-backend>.onrender.com/mcp`
+- **Frontend (Vercel):** https://twiggy-genie-wheat-seven.vercel.app
+- **Backend API (Render):** https://twiggy-genie-api-m5ah.onrender.com
+- **Health Check:** https://twiggy-genie-api-m5ah.onrender.com/health
+- **Remote MCP Endpoint:** https://twiggy-genie-api-m5ah.onrender.com/mcp
+
+> *Note: Render Free spins down after 15 minutes of inactivity and takes about 1 minute to wake up.*
 
 ---
 
@@ -101,7 +103,7 @@ curl -s -X POST http://127.0.0.1:8000/mcp \
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "https://<your-backend>.onrender.com/mcp",
+      "url": "https://twiggy-genie-api-m5ah.onrender.com/mcp",
       "headers": {
         "Authorization": "Bearer <jwt-from-api-eval-token>"
       }
