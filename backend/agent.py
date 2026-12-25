@@ -77,6 +77,22 @@ _NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PURE_CONFIRM_RE = re.compile(
+    r"(?:"
+    r"yes|yep|yeah|yup|haan|haa|han|hn|ji|"
+    r"confirm|confirmed|confirming|"
+    r"go\s+ahead|proceed|book\s+it|order\s+it|"
+    r"place\s+(?:it|the\s+order|my\s+order|order)|"
+    r"kar\s*do|kardo|bhej\s*do|theek\s+hai|bilkul|"
+    r"ok\s+order|ok\s+place|"
+    r"yes(?:,\s*|\s+)(?:please|go\s+ahead|confirm|confirmed|place\s+it|place\s+the\s+order|proceed|order\s+it)|"
+    r"(?:haan|hn|ji)(?:,\s*|\s+)(?:please|kar\s*do|kardo|bhej\s*do|confirm|place\s+it|go\s+ahead)|"
+    r"(?:confirm|confirmed)(?:,\s*|\s+)(?:please|go\s+ahead|place\s+it|order\s+it)|"
+    r"(?:go\s+ahead|place\s+it|place\s+the\s+order|proceed)(?:,\s*|\s+)please"
+    r")",
+    re.IGNORECASE,
+)
+
 
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
@@ -165,6 +181,35 @@ def _is_explicit_confirmation(text: str) -> bool:
     if _NEGATION_RE.search(cleaned):
         return False
     return bool(_EXPLICIT_CONFIRM_RE.search(cleaned))
+
+
+def _is_pure_confirmation(text: str) -> bool:
+    """Return True only when the entire message is a standalone confirmation."""
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r"^[\s,!?.:;\"'()]+|[\s,!?.:;\"'()]+$", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned:
+        return False
+    return bool(_PURE_CONFIRM_RE.fullmatch(cleaned))
+
+
+def _select_tools_for_turn(
+    *,
+    all_tools: list[StructuredTool],
+    mcp_tool_map: dict[str, StructuredTool],
+    prior_awaiting_confirm: bool,
+    prior_confirmation_id: str | None,
+    user_text: str,
+) -> tuple[list[StructuredTool], bool]:
+    """Bind only place_order when a pure confirmation answers a pending preview."""
+    if (
+        prior_awaiting_confirm
+        and prior_confirmation_id
+        and _is_pure_confirmation(user_text)
+        and "place_order" in mcp_tool_map
+    ):
+        return [mcp_tool_map["place_order"]], True
+    return list(all_tools), False
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -584,7 +629,21 @@ async def run_agent_turn(
             **mcp_tool_map,
             **internal_tools,
         }
-        llm_with_tools = llm.bind_tools(all_tools)
+        bound_tools, pure_confirm_mode = _select_tools_for_turn(
+            all_tools=all_tools,
+            mcp_tool_map=mcp_tool_map,
+            prior_awaiting_confirm=prior_awaiting_confirm,
+            prior_confirmation_id=str(prior_confirmation_id) if prior_confirmation_id else None,
+            user_text=user_text,
+        )
+        if pure_confirm_mode and not (prior_requires_extra and not prior_extra_confirm_ack):
+            system_prompt += (
+                f"\n\nPure Confirmation Mode: The user gave a standalone confirmation "
+                f"for the pending preview. Call `place_order` directly with "
+                f"confirmation_id=\"{prior_confirmation_id}\" and "
+                f"confirm_above_2000={prior_requires_extra}. Do NOT search menus or rebuild the cart."
+            )
+        llm_with_tools = llm.bind_tools(bound_tools)
 
         async def agent_node(state: AgentState) -> dict[str, Any]:
             response = await _ainvoke_with_retry(llm_with_tools, state["messages"])
